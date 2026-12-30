@@ -21,6 +21,7 @@ cpp/port_plan_assets
 cpp/data/
 cpp/tmp/
 cpp/medium_testing/
+cpp/modules
 
 cpp/plan
 

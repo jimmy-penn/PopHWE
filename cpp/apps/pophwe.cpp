@@ -2,6 +2,7 @@
 #include "pophwe/io.hpp"
 
 #include <charconv>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <exception>
@@ -14,6 +15,26 @@
 namespace {
 
 constexpr std::string_view kVersion = "0.1.0";
+
+bool ends_with_ci(std::string_view text, std::string_view suffix) {
+    if (text.size() < suffix.size()) {
+        return false;
+    }
+    const std::size_t offset = text.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        const auto left = static_cast<unsigned char>(text[offset + i]);
+        const auto right = static_cast<unsigned char>(suffix[i]);
+        if (std::tolower(left) != std::tolower(right)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_plink_path(std::string_view path) {
+    return ends_with_ci(path, ".bed") || ends_with_ci(path, ".bim") ||
+           ends_with_ci(path, ".fam");
+}
 
 enum class ParseOutcome {
     ok,
@@ -33,17 +54,17 @@ struct HweCommand {
 
 void print_top_help(std::ostream& out) {
     out << "pophwe " << kVersion
-        << " - genotype counts and stratified HWE statistics from VCF data\n"
+        << " - genotype counts and stratified HWE statistics from VCF or PLINK data\n"
         << "\n"
         << "Usage:\n"
-        << "  pophwe counts <vcf.gz> <sample_population> <output.tsv> [options]\n"
+        << "  pophwe counts <vcf.gz|genotype.bed> <sample_population> <output.tsv> [options]\n"
         << "  pophwe hwe <counts.tsv> <output.tsv> [options]\n"
         << "  pophwe help [counts|hwe]\n"
         << "  pophwe --help\n"
         << "  pophwe --version\n"
         << "\n"
         << "Commands:\n"
-        << "  counts   Assign VCF samples to ancestry groups and count genotypes per group.\n"
+        << "  counts   Assign VCF/PLINK samples to ancestry groups and count genotypes per group.\n"
         << "  hwe      Compute pooled and stratified HWE statistics from a counts TSV.\n"
         << "  help     Show this help, or help for one of the commands above.\n"
         << "\n"
@@ -69,13 +90,15 @@ void print_top_help(std::ostream& out) {
 
 void print_counts_help(std::ostream& out) {
     out << "Usage:\n"
-        << "  pophwe counts <vcf.gz> <sample_population> <output.tsv> [options]\n"
+        << "  pophwe counts <vcf.gz|genotype.bed> <sample_population> <output.tsv> [options]\n"
         << "\n"
-        << "Assign VCF samples to ancestry groups and count AA/AB/BB genotypes per group.\n"
+        << "Assign VCF or PLINK samples to ancestry groups and count AA/AB/BB genotypes per group.\n"
         << "The counts TSV is written only when --use_groups is given.\n"
         << "\n"
         << "Positional arguments:\n"
-        << "  <vcf.gz>             Gzip-compressed VCF file.\n"
+        << "  <genotype>           Gzip-compressed VCF (.vcf.gz) or PLINK 1 binary set\n"
+        << "                       (.bed/.bim/.fam). Pass any of the three PLINK files;\n"
+        << "                       the other two are found from the same base name.\n"
         << "  <sample_population>  GrafAnc output or a generic Sample/Population TSV.\n"
         << "  <output.tsv>         Destination counts TSV (written only with --use_groups).\n"
         << "\n"
@@ -88,6 +111,12 @@ void print_counts_help(std::ostream& out) {
         << "\n"
         << "Output header columns are 'VariantID' and 'AncID_<label>'; each group cell is\n"
         << "'aa/ab/bb'. Without --use_groups, no counts file is written.\n"
+        << "\n"
+        << "For PLINK input the BED file must be SNP-major. Genotype code 00 (A1/A1) is\n"
+        << "counted as aa, 10 (A1/A2) as ab, 11 (A2/A2) as bb, and missing (01) is\n"
+        << "skipped. FAM individual IDs (column 2) are matched to the sample table.\n"
+        << "A BIM variant ID is used when it is not '.', otherwise CHROM_POS_A1_A2 is\n"
+        << "constructed.\n"
         << "\n"
         << "There is no plotting command here. Plotting is a separate Python stage using\n"
         << "PlotPopHwe.py after 'pophwe hwe' produces the 14-column HWE TSV.\n";
@@ -384,11 +413,13 @@ int run_counts_command(const std::vector<std::string_view>& args) {
             break;
     }
 
-    const std::string& vcf_file = command.positional[0];
+    const std::string& genotype_file = command.positional[0];
     const std::string& sample_population_file = command.positional[1];
     const std::string& output_file = command.positional[2];
+    const bool plink_input = is_plink_path(genotype_file);
 
-    std::cout << "Reading VCF file: " << vcf_file << '\n';
+    std::cout << (plink_input ? "Reading PLINK file: " : "Reading VCF file: ")
+              << genotype_file << '\n';
     std::cout << "Reading sample population table: " << sample_population_file << '\n';
     if (!command.options.merge_list.empty()) {
         std::cout << "Using merge list: " << command.options.merge_list << '\n';
@@ -397,7 +428,7 @@ int run_counts_command(const std::vector<std::string_view>& args) {
     pophwe::CountsRunInfo info;
     pophwe::RunResult result;
     try {
-        result = pophwe::run_counts(vcf_file, sample_population_file, output_file,
+        result = pophwe::run_counts(genotype_file, sample_population_file, output_file,
                                     command.options, info);
     } catch (const std::exception& ex) {
         print_runtime_error("counts", ex.what());
@@ -411,13 +442,16 @@ int run_counts_command(const std::vector<std::string_view>& args) {
         return 1;
     }
 
-    std::cout << "VCF samples: " << info.vcf_samples << '\n';
+    std::cout << (plink_input ? "PLINK samples: " : "VCF samples: ")
+              << info.vcf_samples << '\n';
     std::cout << "Population-table samples: " << info.pop_table_samples << '\n';
     if (info.excluded_samples != 0) {
         std::cout << "Excluded samples: " << info.excluded_samples << '\n';
     }
     if (info.unassigned_vcf_samples != 0) {
-        std::cout << "Unassigned VCF samples: " << info.unassigned_vcf_samples << '\n';
+        std::cout << (plink_input ? "Unassigned PLINK samples: "
+                                  : "Unassigned VCF samples: ")
+                  << info.unassigned_vcf_samples << '\n';
     }
     std::cout << "Total " << info.groups << " ancestry groups\n";
     for (const auto& group : info.group_sizes) {
@@ -434,7 +468,9 @@ int run_counts_command(const std::vector<std::string_view>& args) {
         }
     } else {
         std::cout << "NOTE: --use_groups was not specified, so no counts file was written.\n";
-        std::cout << "      Preview mode did not scan VCF variant records.\n";
+        std::cout << (plink_input
+                          ? "      Preview mode did not read PLINK genotype records.\n"
+                          : "      Preview mode did not scan VCF variant records.\n");
         std::cout << "      Re-run with --use_groups to write the counts TSV to " << output_file
                   << ".\n";
     }

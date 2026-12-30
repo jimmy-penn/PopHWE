@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -247,7 +248,7 @@ class GzipReader {
 public:
     enum class Status { line, eof, error };
 
-    GzipReader() = default;
+    GzipReader() : buffer_(kOutputChunkSize) {}
     GzipReader(const GzipReader&) = delete;
     GzipReader& operator=(const GzipReader&) = delete;
 
@@ -279,22 +280,53 @@ public:
         return true;
     }
 
-    Status read_line(std::string& line, std::string& error) {
-        line.clear();
+    // Returns a view into the internal decompression buffer.  The view stays
+    // valid until the next call to read_line() and is never copied for lines
+    // that fit in the buffer (the common case).  Only lines larger than the
+    // whole buffer are copied into a grown buffer as they are assembled.
+    Status read_line(std::string_view& line, std::string& error) {
+        line = {};
         for (;;) {
             if (pos_ < len_) {
-                const char ch = buffer_[pos_++];
-                if (ch == '\n') {
-                    strip_trailing_cr(line);
+                const char* const start = buffer_.data() + pos_;
+                const std::size_t available = len_ - pos_;
+                const void* const newline = std::memchr(start, '\n', available);
+                if (newline != nullptr) {
+                    const std::size_t length =
+                        static_cast<std::size_t>(static_cast<const char*>(newline) - start);
+                    line = std::string_view(start, length);
+                    if (!line.empty() && line.back() == '\r') {
+                        line.remove_suffix(1);
+                    }
+                    pos_ += length + 1;
                     return Status::line;
                 }
-                line.push_back(ch);
-                continue;
-            }
 
-            if (finished_) {
-                strip_trailing_cr(line);
-                return line.empty() ? Status::eof : Status::line;
+                if (finished_) {
+                    line = std::string_view(start, available);
+                    if (!line.empty() && line.back() == '\r') {
+                        line.remove_suffix(1);
+                    }
+                    pos_ = len_;
+                    return line.empty() ? Status::eof : Status::line;
+                }
+
+                // Keep the partial line at the front of the buffer and append
+                // the next decompressed chunk after it.
+                if (pos_ != 0) {
+                    std::memmove(buffer_.data(), start, available);
+                    pos_ = 0;
+                    len_ = available;
+                }
+                if (len_ == buffer_.size()) {
+                    buffer_.resize(buffer_.size() * 2);
+                }
+            } else {
+                if (finished_) {
+                    return Status::eof;
+                }
+                pos_ = 0;
+                len_ = 0;
             }
 
             if (!pump(error)) {
@@ -304,11 +336,8 @@ public:
     }
 
 private:
-    static void strip_trailing_cr(std::string& line) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-    }
+    static constexpr std::size_t kOutputChunkSize = 1024u * 1024u;
+    static constexpr std::size_t kInputChunkSize = 256u * 1024u;
 
     // Decompress the next chunk into buffer_.  Returns true when either output
     // was produced or the whole gzip stream ended cleanly; returns false with
@@ -366,27 +395,26 @@ private:
                 seen_member_ = true;
             }
 
-            stream_.next_out = reinterpret_cast<Bytef*>(buffer_.data());
-            stream_.avail_out = static_cast<uInt>(buffer_.size());
+            const std::size_t capacity = buffer_.size() - len_;
+            stream_.next_out = reinterpret_cast<Bytef*>(buffer_.data() + len_);
+            stream_.avail_out = static_cast<uInt>(capacity);
             const uInt input_before = stream_.avail_in;
             const int result = inflate(&stream_, Z_NO_FLUSH);
-            const std::size_t produced = buffer_.size() - stream_.avail_out;
+            const std::size_t produced = capacity - stream_.avail_out;
 
             if (result == Z_STREAM_END) {
                 // inflate has verified the CRC32 and ISIZE trailer before it
                 // returns Z_STREAM_END.  Ending without it is truncation.
                 member_active_ = false;
                 if (produced > 0) {
-                    pos_ = 0;
-                    len_ = produced;
+                    len_ += produced;
                     return true;
                 }
                 continue;
             }
 
             if (produced > 0 && (result == Z_OK || result == Z_BUF_ERROR)) {
-                pos_ = 0;
-                len_ = produced;
+                len_ += produced;
                 return true;
             }
 
@@ -427,8 +455,8 @@ private:
     bool input_eof_{false};
     bool finished_{false};
     std::string path_;
-    std::array<char, 65536> buffer_{};
-    std::array<unsigned char, 65536> in_{};
+    std::vector<char> buffer_;
+    std::array<unsigned char, kInputChunkSize> in_{};
     std::size_t pos_{0};
     std::size_t len_{0};
 };
@@ -671,7 +699,7 @@ bool read_vcf_header(GzipReader& reader, const std::string& path,
     static constexpr std::array<std::string_view, 9> kExpectedHeader = {
         "#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"};
 
-    std::string line;
+    std::string_view line;
     std::vector<std::string_view> fields;
     for (;;) {
         const auto status = reader.read_line(line, error);
@@ -968,9 +996,309 @@ void write_variant_id(std::string& output, const std::vector<std::string_view>& 
     output += fields[4];
 }
 
+// ---------------------------------------------------------------------------
+// PLINK 1 binary genotype set (.bed / .bim / .fam)
+// ---------------------------------------------------------------------------
+
+struct PlinkSet {
+    std::string bed_path;
+    std::string bim_path;
+    std::string fam_path;
+    std::uint64_t num_variants{};
+    std::size_t bytes_per_variant{};
+};
+
+bool is_plink_extension(const std::string& path) {
+    return ends_with_ci(path, ".bed") || ends_with_ci(path, ".bim") ||
+           ends_with_ci(path, ".fam");
+}
+
+void split_whitespace(std::string_view text, std::vector<std::string_view>& fields) {
+    fields.clear();
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) {
+            ++i;
+        }
+        if (i == text.size()) {
+            break;
+        }
+        const std::size_t start = i;
+        while (i < text.size() && text[i] != ' ' && text[i] != '\t') {
+            ++i;
+        }
+        fields.push_back(text.substr(start, i - start));
+    }
+}
+
+// The family/individual ID used by .fam is its second field.  The VCF sample
+// names and sample-population tables in this project use individual IDs.
+bool read_plink_fam(const std::string& path, std::vector<std::string>& samples,
+                    std::string& error) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "didn't find PLINK .fam file " + path;
+        return false;
+    }
+
+    std::string line;
+    std::vector<std::string_view> fields;
+    fields.reserve(8);
+    std::unordered_map<std::string, std::size_t> seen;
+    std::uint64_t line_number = 0;
+    while (read_text_line(input, line)) {
+        ++line_number;
+        if (is_blank(line)) {
+            continue;
+        }
+        split_whitespace(line, fields);
+        if (fields.size() != 6) {
+            error = "Invalid line " + std::to_string(line_number) +
+                    " in PLINK .fam file " + path +
+                    ": expected 6 whitespace-separated fields";
+            return false;
+        }
+        const std::string sample(fields[1]);
+        if (!seen.emplace(sample, samples.size()).second) {
+            error = "Duplicate sample name '" + sample + "' in PLINK .fam file " +
+                    path;
+            return false;
+        }
+        samples.push_back(sample);
+    }
+    if (input.bad()) {
+        error = "failed reading PLINK .fam file " + path;
+        return false;
+    }
+    if (samples.empty()) {
+        error = "Invalid PLINK .fam file " + path + ": no sample rows found";
+        return false;
+    }
+    return true;
+}
+
+bool validate_plink_bim(const std::string& path, std::uint64_t& variant_count,
+                        std::string& error) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "didn't find PLINK .bim file " + path;
+        return false;
+    }
+
+    std::string line;
+    std::vector<std::string_view> fields;
+    fields.reserve(8);
+    std::uint64_t line_number = 0;
+    std::uint64_t count = 0;
+    while (read_text_line(input, line)) {
+        ++line_number;
+        if (is_blank(line)) {
+            continue;
+        }
+        split_whitespace(line, fields);
+        if (fields.size() != 6) {
+            error = "Invalid line " + std::to_string(line_number) +
+                    " in PLINK .bim file " + path +
+                    ": expected 6 whitespace-separated fields";
+            return false;
+        }
+        ++count;
+    }
+    if (input.bad()) {
+        error = "failed reading PLINK .bim file " + path;
+        return false;
+    }
+    variant_count = count;
+    return true;
+}
+
+bool validate_plink_bed(const std::string& path, std::uint64_t variant_count,
+                        std::size_t sample_count, std::size_t& bytes_per_variant,
+                        std::string& error) {
+    bytes_per_variant = (sample_count + 3) / 4;
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        error = "didn't find PLINK .bed file " + path;
+        return false;
+    }
+    const std::streamoff end = input.tellg();
+    if (end < 0) {
+        error = "failed determining size of PLINK .bed file " + path;
+        return false;
+    }
+    const auto file_size = static_cast<std::uint64_t>(end);
+    input.seekg(0, std::ios::beg);
+    unsigned char magic[3] = {};
+    input.read(reinterpret_cast<char*>(magic), 3);
+    if (input.gcount() != 3) {
+        error = "Invalid PLINK .bed file " + path + ": file is too short";
+        return false;
+    }
+    if (magic[0] != 0x6c || magic[1] != 0x1b) {
+        error = "Invalid PLINK .bed file " + path +
+                ": bad magic bytes (expected 6c 1b)";
+        return false;
+    }
+    if (magic[2] != 0x01) {
+        if (magic[2] == 0x00) {
+            error = "Unsupported PLINK .bed file " + path +
+                    ": individual-major mode is not supported (expected SNP-major "
+                    "mode 0x01)";
+        } else {
+            error = "Unsupported PLINK .bed file " + path +
+                    ": expected SNP-major mode (0x01)";
+        }
+        return false;
+    }
+    if (variant_count >
+        (std::numeric_limits<std::uint64_t>::max() - 3) / bytes_per_variant) {
+        error = "Invalid PLINK .bed file " + path + ": variant count is too large";
+        return false;
+    }
+    const std::uint64_t expected =
+        3 + variant_count * static_cast<std::uint64_t>(bytes_per_variant);
+    if (file_size != expected) {
+        error = "Invalid PLINK .bed file " + path + ": size is " +
+                std::to_string(file_size) + " bytes, expected " +
+                std::to_string(expected) + " for " +
+                std::to_string(variant_count) + " variants and " +
+                std::to_string(sample_count) + " samples";
+        return false;
+    }
+    return true;
+}
+
+RunResult open_plink_set(const std::string& input, PlinkSet& set,
+                         std::vector<std::string>& samples) {
+    const std::string stem = input.substr(0, input.size() - 4);
+    set.bed_path = ends_with_ci(input, ".bed") ? input : stem + ".bed";
+    set.bim_path = ends_with_ci(input, ".bim") ? input : stem + ".bim";
+    set.fam_path = ends_with_ci(input, ".fam") ? input : stem + ".fam";
+
+    std::string error;
+    if (!read_plink_fam(set.fam_path, samples, error)) {
+        return fail(std::move(error));
+    }
+    if (!validate_plink_bim(set.bim_path, set.num_variants, error)) {
+        return fail(std::move(error));
+    }
+    if (!validate_plink_bed(set.bed_path, set.num_variants, samples.size(),
+                            set.bytes_per_variant, error)) {
+        return fail(std::move(error));
+    }
+    return RunResult{true, {}};
+}
+
+void write_plink_variant_id(std::string& output,
+                            const std::vector<std::string_view>& fields) {
+    // A meaningful PLINK variant ID is used verbatim.  PLINK's "." placeholder
+    // is replaced with CHROM_POS_A1_A2 using the .bim column order.
+    const std::string_view id = fields[1];
+    if (id != ".") {
+        output.assign(id.data(), id.size());
+        return;
+    }
+    output.clear();
+    output.reserve(fields[0].size() + fields[3].size() + fields[4].size() +
+                   fields[5].size() + 3);
+    output += fields[0];
+    output.push_back('_');
+    output += fields[3];
+    output.push_back('_');
+    output += fields[4];
+    output.push_back('_');
+    output += fields[5];
+}
+
+RunResult write_plink_counts(
+    const PlinkSet& plink, const std::vector<std::string>& samples,
+    const std::vector<std::optional<std::size_t>>& column_group,
+    std::vector<GenotypeCounts>& counts, std::ofstream& output,
+    const std::string& output_file, CountsRunInfo& info) {
+    std::ifstream bed(plink.bed_path, std::ios::binary);
+    if (!bed) {
+        return fail("cannot open PLINK .bed file " + plink.bed_path +
+                    " for reading");
+    }
+    unsigned char magic[3] = {};
+    bed.read(reinterpret_cast<char*>(magic), 3);
+    if (bed.gcount() != 3) {
+        return fail("Invalid PLINK .bed file " + plink.bed_path +
+                    ": file is too short");
+    }
+
+    std::ifstream bim(plink.bim_path, std::ios::binary);
+    if (!bim) {
+        return fail("cannot open PLINK .bim file " + plink.bim_path +
+                    " for reading");
+    }
+
+    std::vector<unsigned char> packed(plink.bytes_per_variant);
+    std::string line;
+    std::string variant_id;
+    std::vector<std::string_view> fields;
+    fields.reserve(8);
+    std::uint64_t record_number = 0;
+    std::uint64_t written_number = 0;
+
+    while (read_text_line(bim, line)) {
+        if (is_blank(line)) {
+            continue;
+        }
+        ++record_number;
+        split_whitespace(line, fields);
+        if (fields.size() != 6) {
+            return fail("Invalid line in PLINK .bim file " + plink.bim_path +
+                        ": expected 6 whitespace-separated fields");
+        }
+        if (!bed.read(reinterpret_cast<char*>(packed.data()),
+                      static_cast<std::streamsize>(packed.size()))) {
+            return fail("Invalid PLINK .bed file " + plink.bed_path +
+                        ": file ended while reading variant " +
+                        std::to_string(record_number));
+        }
+
+        write_plink_variant_id(variant_id, fields);
+        std::fill(counts.begin(), counts.end(), GenotypeCounts{});
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            const auto group = column_group[i];
+            if (!group.has_value()) {
+                continue;
+            }
+            const unsigned code =
+                (static_cast<unsigned>(packed[i >> 2]) >> ((i & 3u) * 2u)) & 3u;
+            // PLINK BED codes: 00 = A1/A1, 01 = missing, 10 = A1/A2,
+            // 11 = A2/A2.  Map A1 to the A genotype and A2 to the B genotype.
+            if (code == 0) {
+                ++counts[*group].aa;
+            } else if (code == 2) {
+                ++counts[*group].ab;
+            } else if (code == 3) {
+                ++counts[*group].bb;
+            }
+        }
+
+        write_counts_row(output, variant_id, counts);
+        if (!output) {
+            return fail("failed writing counts to output file " + output_file);
+        }
+        ++written_number;
+        info.variants_read = record_number;
+        info.variants_written = written_number;
+    }
+    if (bim.bad()) {
+        return fail("failed reading PLINK .bim file " + plink.bim_path);
+    }
+    if (record_number != plink.num_variants) {
+        return fail("PLINK .bim file " + plink.bim_path +
+                    " changed while it was being read");
+    }
+    return RunResult{true, {}};
+}
+
 }  // namespace
 
-RunResult run_counts(const std::string& vcf_file,
+RunResult run_counts(const std::string& genotype_file,
                      const std::string& sample_pop_file,
                      const std::string& output_file,
                      const CountsOptions& options,
@@ -980,8 +1308,11 @@ RunResult run_counts(const std::string& vcf_file,
     if (options.num_mix_groups < 1 || options.num_mix_groups > 100) {
         return fail("--num_mix_groups must be between 1 and 100");
     }
-    if (!ends_with_ci(vcf_file, ".vcf.gz")) {
-        return fail("VCF file " + vcf_file + " is not a .vcf.gz file");
+    const bool vcf_input = ends_with_ci(genotype_file, ".vcf.gz");
+    const bool plink_input = is_plink_extension(genotype_file);
+    if (!vcf_input && !plink_input) {
+        return fail("VCF file " + genotype_file +
+                    " is not a .vcf.gz file (or a PLINK .bed/.bim/.fam file)");
     }
     if (!ends_with_ci(sample_pop_file, ".txt")) {
         return fail("Sample population file " + sample_pop_file +
@@ -990,13 +1321,20 @@ RunResult run_counts(const std::string& vcf_file,
 
     std::string error;
     GzipReader vcf;
-    if (!vcf.open(vcf_file, error)) {
-        return fail(std::move(error));
-    }
-
+    PlinkSet plink;
     std::vector<std::string> vcf_samples;
-    if (!read_vcf_header(vcf, vcf_file, vcf_samples, error)) {
-        return fail(std::move(error));
+    if (vcf_input) {
+        if (!vcf.open(genotype_file, error)) {
+            return fail(std::move(error));
+        }
+        if (!read_vcf_header(vcf, genotype_file, vcf_samples, error)) {
+            return fail(std::move(error));
+        }
+    } else {
+        RunResult plink_result = open_plink_set(genotype_file, plink, vcf_samples);
+        if (!plink_result.ok) {
+            return plink_result;
+        }
     }
 
     PopulationTable table;
@@ -1089,77 +1427,90 @@ RunResult run_counts(const std::string& vcf_file,
     }
 
     std::vector<GenotypeCounts> counts(labels.size());
-    std::vector<std::string_view> fields;
-    fields.reserve(9 + vcf_samples.size());
-    std::string line;
-    std::string variant_id;
-    std::uint64_t record_number = 0;
-    std::uint64_t written_number = 0;
-    const std::size_t expected_fields = 9 + vcf_samples.size();
+    if (vcf_input) {
+        std::vector<std::string_view> fields;
+        fields.reserve(9 + vcf_samples.size());
+        std::string_view line;
+        std::string variant_id;
+        std::uint64_t record_number = 0;
+        std::uint64_t written_number = 0;
+        const std::size_t expected_fields = 9 + vcf_samples.size();
 
-    for (;;) {
-        const auto status = vcf.read_line(line, error);
-        if (status == GzipReader::Status::error) {
-            return fail(std::move(error));
-        }
-        if (status == GzipReader::Status::eof) {
-            break;
-        }
-        if (is_blank(line)) {
-            continue;
-        }
-        if (!line.empty() && line[0] == '#') {
-            if (line.compare(0, 6, "#CHROM") == 0) {
-                return fail("Duplicate #CHROM header in VCF file " + vcf_file);
+        for (;;) {
+            const auto status = vcf.read_line(line, error);
+            if (status == GzipReader::Status::error) {
+                return fail(std::move(error));
             }
-            continue;
-        }
-
-        ++record_number;
-        split_tabs(line, fields);
-        if (fields.size() != expected_fields) {
-            return fail("VCF record " + std::to_string(record_number) + " in " +
-                        vcf_file + " has " + std::to_string(fields.size()) +
-                        " columns, expected exactly " +
-                        std::to_string(expected_fields));
-        }
-        info.variants_read = record_number;
-
-        write_variant_id(variant_id, fields);
-        std::fill(counts.begin(), counts.end(), GenotypeCounts{});
-
-        const int gt_index = find_gt_index(fields[8]);
-        if (gt_index >= 0) {
-            for (std::size_t i = 0; i < vcf_samples.size(); ++i) {
-                const auto group = column_group[i];
-                if (!group.has_value()) {
-                    continue;
+            if (status == GzipReader::Status::eof) {
+                break;
+            }
+            if (is_blank(line)) {
+                continue;
+            }
+            if (!line.empty() && line[0] == '#') {
+                if (line.compare(0, 6, "#CHROM") == 0) {
+                    return fail("Duplicate #CHROM header in VCF file " +
+                                genotype_file);
                 }
-                const auto genotype = extract_subfield(fields[9 + i], gt_index);
-                if (!genotype.has_value()) {
-                    continue;
-                }
-                const int pair = genotype_pair(*genotype);
-                if (pair < 0) {
-                    continue;
-                }
-                GenotypeCounts& group_counts = counts[*group];
-                if (pair == 0) {
-                    ++group_counts.aa;
-                } else if (pair == 3) {
-                    ++group_counts.bb;
-                } else {
-                    ++group_counts.ab;
+                continue;
+            }
+
+            ++record_number;
+            split_tabs(line, fields);
+            if (fields.size() != expected_fields) {
+                return fail("VCF record " + std::to_string(record_number) +
+                            " in " + genotype_file + " has " +
+                            std::to_string(fields.size()) +
+                            " columns, expected exactly " +
+                            std::to_string(expected_fields));
+            }
+            info.variants_read = record_number;
+
+            write_variant_id(variant_id, fields);
+            std::fill(counts.begin(), counts.end(), GenotypeCounts{});
+
+            const int gt_index = find_gt_index(fields[8]);
+            if (gt_index >= 0) {
+                for (std::size_t i = 0; i < vcf_samples.size(); ++i) {
+                    const auto group = column_group[i];
+                    if (!group.has_value()) {
+                        continue;
+                    }
+                    const auto genotype =
+                        extract_subfield(fields[9 + i], gt_index);
+                    if (!genotype.has_value()) {
+                        continue;
+                    }
+                    const int pair = genotype_pair(*genotype);
+                    if (pair < 0) {
+                        continue;
+                    }
+                    GenotypeCounts& group_counts = counts[*group];
+                    if (pair == 0) {
+                        ++group_counts.aa;
+                    } else if (pair == 3) {
+                        ++group_counts.bb;
+                    } else {
+                        ++group_counts.ab;
+                    }
                 }
             }
-        }
 
-        write_counts_row(output, variant_id, counts);
-        if (!output) {
-            return fail("failed writing counts to output file " + output_file);
+            write_counts_row(output, variant_id, counts);
+            if (!output) {
+                return fail("failed writing counts to output file " +
+                            output_file);
+            }
+            ++written_number;
+            info.variants_written = written_number;
         }
-        ++written_number;
-        info.variants_written = written_number;
+    } else {
+        RunResult write_result =
+            write_plink_counts(plink, vcf_samples, column_group, counts,
+                               output, output_file, info);
+        if (!write_result.ok) {
+            return write_result;
+        }
     }
 
     output.flush();

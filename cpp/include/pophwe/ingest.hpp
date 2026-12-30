@@ -35,9 +35,10 @@ struct CountsRunInfo {
     std::vector<GroupSize> group_sizes;
 };
 
-// Validates the VCF/sample table, builds the group plan, and optionally writes
-// the counts TSV (only when options.use_groups is true).
-[[nodiscard]] RunResult run_counts(const std::string& vcf_file,
+// Validates a VCF (.vcf.gz) or PLINK 1 binary genotype set (.bed/.bim/.fam)
+// and the sample table, builds the group plan, and optionally writes the
+// counts TSV (only when options.use_groups is true).
+[[nodiscard]] RunResult run_counts(const std::string& genotype_file,
                                    const std::string& sample_pop_file,
                                    const std::string& output_file,
                                    const CountsOptions& options,

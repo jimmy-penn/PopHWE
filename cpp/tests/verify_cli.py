@@ -270,6 +270,45 @@ def main() -> int:
             raise AssertionError(f"synthetic counts mismatch:\n{actual}\nexpected:\n{expected}")
         print("ok  missing sample and non-first GT handled")
 
+        # PLINK binary genotype set, selected by the .bed/.bim/.fam extension.
+        plink_base = tmpdir / "synthetic-plink"
+        (tmpdir / "synthetic-plink.fam").write_text(
+            "F1 S1 0 0 0 -9\nF2 S2 0 0 0 -9\nF3 S3 0 0 0 -9\n", encoding="utf-8"
+        )
+        (tmpdir / "synthetic-plink.bim").write_text(
+            "1\t.\t0\t10\tA\tG\n", encoding="utf-8"
+        )
+        # SNP-major magic plus one byte: S1=00 (A1/A1), S2=10 (A1/A2),
+        # S3=11 (A2/A2).
+        (tmpdir / "synthetic-plink.bed").write_bytes(
+            bytes([0x6C, 0x1B, 0x01, 0x38])
+        )
+        plink_pops = tmpdir / "synthetic-plink.pops.txt"
+        plink_pops.write_text(
+            "Sample\tPopulation\nS1\tPopA\nS2\tPopB\nS3\tPopA\n", encoding="utf-8"
+        )
+        plink_expected = [
+            "VariantID\tAncID_PopA\tAncID_PopB",
+            "1_10_A_G\t1/0/1\t0/1/0",
+        ]
+        for extension in (".bed", ".bim", ".fam"):
+            plink_out = tmpdir / f"plink{extension}.tsv"
+            run(
+                [
+                    str(pophwe),
+                    "counts",
+                    str(plink_base) + extension,
+                    str(plink_pops),
+                    str(plink_out),
+                    "--use_groups",
+                ]
+            )
+            if read_lines(plink_out) != plink_expected:
+                raise AssertionError(
+                    f"PLINK {extension} counts mismatch:\n{read_lines(plink_out)}"
+                )
+        print("ok  PLINK .bed/.bim/.fam input counts")
+
         # HWE table from the 22-group input. This is the same input that
         # produced the legacy baseline (despite the baseline's mrg10 name).
         hwe = tmpdir / "hwe.tsv"

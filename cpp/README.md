@@ -3,8 +3,9 @@
 `pophwe` is a C++20 implementation of the two data-processing stages of the
 PopHWE4AI pipeline:
 
-1. `pophwe counts` assigns VCF samples to ancestry groups and counts AA/AB/BB
-   genotypes per group.
+1. `pophwe counts` reads genotypes from a gzip-compressed VCF or a PLINK 1
+   binary set (`.bed`/`.bim`/`.fam`), assigns samples to ancestry groups, and
+   counts AA/AB/BB genotypes per group.
 2. `pophwe hwe` reads those counts and writes the stratified HWE statistics
    table.
 
@@ -83,7 +84,7 @@ binary and the headers.
 ## Commands
 
 ```text
-pophwe counts <vcf.gz> <sample_population> <output.tsv> [options]
+pophwe counts <vcf.gz|genotype.bed> <sample_population> <output.tsv> [options]
 pophwe hwe <counts.tsv> <output.tsv> [options]
 pophwe help [counts|hwe]
 pophwe --help
@@ -97,7 +98,7 @@ options; `pophwe hwe --help` does the same for `hwe`.
 ### `pophwe counts`
 
 ```text
-pophwe counts <vcf.gz> <sample_population> <output.tsv> \
+pophwe counts <vcf.gz|genotype.bed> <sample_population> <output.tsv> \
     [--use_sub_anc] [--num_mix_groups N] [--use_groups] [--merge_list FILE]
 ```
 
@@ -108,10 +109,11 @@ pophwe counts <vcf.gz> <sample_population> <output.tsv> \
 | `--use_groups` | off | Write the counts TSV to `<output.tsv>` |
 | `--merge_list FILE` | none | Two-column group merge/remove list |
 
-Without `--use_groups`, the command validates the VCF header and sample table,
-builds and summarizes the ancestry groups and any merge list, and then stops
-**without scanning variant records or writing a counts file**. Re-run it with
-`--use_groups` to write the TSV. With `--use_groups`, the final report line is
+Without `--use_groups`, the command validates the VCF header / PLINK set
+structure and sample table, builds and summarizes the ancestry groups and any
+merge list, and then stops **without scanning genotype records or writing a
+counts file**. Re-run it with `--use_groups` to write the TSV. With
+`--use_groups`, the final report line is
 `Saved total <rows> lines to output file <output.tsv>`.
 
 The summary includes the VCF sample count, the number of ancestry groups
@@ -154,9 +156,9 @@ returned status zero; returning nonzero for failures is an intentional change.
 
 ## Input formats
 
-All tables are tab-separated. `pophwe counts` requires the VCF filename to end
-in `.vcf.gz` and the sample-population filename to end in `.txt` (both
-case-insensitive), matching the legacy command's validation.
+All tables are tab-separated. `pophwe counts` requires the genotype filename to
+end in `.vcf.gz`, `.bed`, `.bim`, or `.fam` (case-insensitive) and the
+sample-population filename to end in `.txt`.
 
 ### VCF
 
@@ -178,6 +180,34 @@ transparent mode. Zero padding after completed gzip members is tolerated (as in
 Python's `gzip`), while trailing non-zero garbage is rejected. Preview mode
 reads only up to the header, so truncation after the header is detected by the
 write run.
+
+### PLINK binary files
+
+Pass any of the three files of a PLINK 1 binary set; the other two are located
+by replacing the `.bed`/`.bim`/`.fam` extension with the sibling extension from
+the same base name. For example:
+
+```sh
+pophwe counts cohort.bed sample_pops.txt counts.tsv --use_groups
+```
+
+The `.bed` file must be SNP-major (magic bytes `6c 1b 01`) and its size must
+match the `.bim` variant count and `.fam` sample count. Individual-major BED
+files are rejected. The `.fam` individual ID (second whitespace-separated
+field) is matched to the sample-population table; duplicate IDs and malformed
+six-field rows are errors. Each `.bim` row must have six whitespace-separated
+fields (`CHROM ID CM BP A1 A2`).
+
+Genotype decoding follows PLINK: `00` (A1/A1) contributes to AA, `10` (A1/A2)
+to AB, `11` (A2/A2) to BB, and `01` (missing) is skipped. Padding bits in the
+last byte of each variant are ignored. Note that PLINK stores A1/A2 rather
+than VCF REF/ALT, so a variant whose A1 is the VCF ALT allele has its AA and BB
+counts swapped relative to VCF input; this is inherent to the file format.
+
+A non-`.` `.bim` variant ID is used verbatim. When the ID is `.`, the output ID
+is `CHROM_POS_A1_A2` using the `.bim` columns. Variants appear in `.bim` order.
+Preview mode validates the `.fam`/`.bim`/`.bed` headers and sizes and summarizes
+the groups without reading genotype data or creating an output file.
 
 ### Sample-group table
 
@@ -399,10 +429,11 @@ See `VERIFICATION.md` for the exact invocation and coverage.
   GrafAnc numeric field, an empty generic `Population` label, and an empty
   counts file (legacy produced a header-only result) are errors. Duplicate or
   empty VCF sample names are also errors rather than silently skipped.
-- **Input scope.** Only gzip-compressed `.vcf.gz` with best-guess diploid
-  biallelic `0`/`1` genotypes is supported. BCF, CRAM, arbitrary compressed
-  VCFs, multi-allelic/genotype-likelihood models, and unsupported calls are not
-  coerced into counts.
+- **Input scope.** Supported genotype inputs are gzip-compressed `.vcf.gz`
+  with best-guess diploid biallelic `0`/`1` calls, and PLINK 1 binary sets
+  (`.bed`/`.bim`/`.fam`, SNP-major BED only). BCF, CRAM, arbitrary compressed
+  VCFs, PLINK individual-major BED files, genotype-likelihood models, and
+  unsupported VCF calls are not coerced into counts.
 - **Ancestry inference is external.** `pophwe` consumes a GrafAnc or generic
   group table; it does not infer ancestry.
 - **Frozen HWE schema.** The default output remains the 14-column TSV above.

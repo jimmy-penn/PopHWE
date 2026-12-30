@@ -366,6 +366,47 @@ bool write_gzip_file(const std::filesystem::path& file, std::string_view bytes) 
 #endif
 }
 
+// Build a SNP-major PLINK .bed payload from per-variant two-bit genotype
+// codes.  Unused padding bits in the final byte of each variant are set so
+// the decoder is tested for ignoring them.
+std::string plink_bed_bytes(
+    std::size_t sample_count,
+    const std::vector<std::vector<unsigned char>>& variants) {
+    const std::size_t bytes_per_variant = (sample_count + 3) / 4;
+    std::string bytes;
+    bytes.reserve(3 + variants.size() * bytes_per_variant);
+    bytes.push_back(static_cast<char>(0x6c));
+    bytes.push_back(static_cast<char>(0x1b));
+    bytes.push_back(static_cast<char>(0x01));
+    for (const auto& codes : variants) {
+        const std::size_t offset = bytes.size();
+        bytes.resize(offset + bytes_per_variant, '\0');
+        for (std::size_t i = 0; i < sample_count; ++i) {
+            const unsigned code = i < codes.size() ? codes[i] : 1u;
+            const unsigned char packed =
+                static_cast<unsigned char>(code << (2 * (i % 4)));
+            bytes[offset + i / 4] =
+                static_cast<char>(static_cast<unsigned char>(bytes[offset + i / 4]) |
+                                  packed);
+        }
+        const std::size_t remaining = sample_count % 4;
+        if (remaining != 0) {
+            const unsigned mask = ~((1u << (remaining * 2)) - 1u) & 0xffu;
+            bytes[offset + bytes_per_variant - 1] = static_cast<char>(
+                static_cast<unsigned char>(bytes[offset + bytes_per_variant - 1]) |
+                static_cast<unsigned char>(mask));
+        }
+    }
+    return bytes;
+}
+
+bool write_plink_set(const std::filesystem::path& base, std::string_view fam_text,
+                     std::string_view bim_text, std::string_view bed_bytes) {
+    return write_file_bytes(base.string() + ".fam", fam_text) &&
+           write_file_bytes(base.string() + ".bim", bim_text) &&
+           write_file_bytes(base.string() + ".bed", bed_bytes);
+}
+
 bool labels_and_sizes_match(const CountsRunInfo& info,
                             const std::vector<std::string>& labels,
                             const std::vector<std::uint64_t>& sizes) {
@@ -1181,6 +1222,221 @@ void test_record_width_exact(const std::filesystem::path& temp) {
         false);
 }
 
+void test_long_lines_and_buffer_boundaries(const std::filesystem::path& temp) {
+    const auto populations = temp / "long_lines.pops.txt";
+    CHECK(write_file_bytes(populations, "Sample\tPopulation\nS1\tPopA\nS2\tPopB\n"));
+
+    const std::string header =
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n";
+    const std::string record_prefix = "1\t10\t.\tA\tG\t.\t.\t";
+    const std::string record_suffix = "\tGT\t0/0\t0/1\n";
+    const std::size_t buffer_size = 1024u * 1024u;
+    const std::size_t base = header.size() + record_prefix.size() + record_suffix.size();
+    const std::size_t center = buffer_size - base;
+    const std::vector<std::string> expected_lines = {
+        "VariantID\tAncID_PopA\tAncID_PopB", "1_10_A_G\t1/0/0\t0/1/0"};
+
+    const auto run = [&](const std::string& name, std::size_t padding) {
+        std::string vcf_text = header + record_prefix;
+        vcf_text.append(padding, 'N');
+        vcf_text += record_suffix;
+
+        const auto vcf = temp / (name + ".vcf.gz");
+        const auto output = temp / (name + ".tsv");
+        CHECK(write_gzip_file(vcf, vcf_text));
+
+        CountsOptions options;
+        options.use_groups = true;
+        CountsRunInfo info;
+        const RunResult result =
+            pophwe::run_counts(vcf.string(), populations.string(), output.string(),
+                               options, info);
+        CHECK(result.ok);
+        if (!result.ok) {
+            report_failure(name + ": run failed: " + result.error, __FILE__, __LINE__);
+            return;
+        }
+        CHECK_EQ(info.variants_read, std::uint64_t{1});
+        CHECK_EQ(info.variants_written, std::uint64_t{1});
+        std::vector<std::string> actual_lines;
+        CHECK(read_lines(output, actual_lines));
+        CHECK(actual_lines == expected_lines);
+    };
+
+    // Put the record's newline at, just before, and just after the end of one
+    // decompression output buffer.
+    for (std::size_t i = 0; i < 5; ++i) {
+        run("long_line_boundary_" + std::to_string(i), center - 2 + i);
+    }
+
+    // A single record larger than the whole initial buffer must be kept
+    // intact while the buffer grows.
+    run("long_line_growth", buffer_size * 2 + 17);
+}
+
+void test_plink_counts(const std::filesystem::path& temp) {
+    const auto base = temp / "synthetic_plink";
+    const std::string fam_text =
+        "F1 S1 0 0 0 -9\n"
+        "F2 S2 0 0 0 -9\n"
+        "F3 S3 0 0 0 -9\n"
+        "F4 S4 0 0 0 -9\n"
+        "F5 S5 0 0 0 -9\n";
+    const std::string bim_text =
+        "1\t.\t0\t100\tA\tG\n"
+        "1\trs42\t0\t200\tC\tT\n"
+        "2\t.\t0\t300\tG\tA\n";
+    // PLINK codes: 0 = A1/A1, 1 = missing, 2 = A1/A2, 3 = A2/A2.
+    const std::vector<std::vector<unsigned char>> variants = {
+        {0, 1, 2, 3, 3}, {3, 2, 1, 0, 0}, {0, 0, 0, 0, 1}};
+    CHECK(write_plink_set(base, fam_text, bim_text, plink_bed_bytes(5, variants)));
+
+    const auto populations = temp / "synthetic_plink.pops.txt";
+    CHECK(write_file_bytes(populations,
+                           "Sample\tPopulation\n"
+                           "S1\tPopA\nS2\tPopB\nS3\tPopA\nS4\tPopB\nS5\tPopA\n"));
+
+    const std::vector<std::string> expected_lines = {
+        "VariantID\tAncID_PopA\tAncID_PopB",
+        "1_100_A_G\t1/1/1\t0/0/1",
+        "rs42\t1/0/1\t1/1/0",
+        "2_300_G_A\t2/0/0\t2/0/0"};
+
+    for (const char* suffix : {".bed", ".bim", ".fam"}) {
+        CountsOptions options;
+        options.use_groups = true;
+        CountsRunInfo info;
+        const auto output =
+            temp / (std::string("plink_output") + suffix + ".tsv");
+        const RunResult result = pophwe::run_counts(
+            base.string() + suffix, populations.string(), output.string(),
+            options, info);
+        CHECK(result.ok);
+        if (!result.ok) {
+            report_failure(std::string("PLINK ") + suffix + " run failed: " +
+                               result.error,
+                           __FILE__, __LINE__);
+            continue;
+        }
+        CHECK_EQ(info.vcf_samples, std::size_t{5});
+        CHECK_EQ(info.unassigned_vcf_samples, std::size_t{0});
+        CHECK_EQ(info.groups, std::size_t{2});
+        CHECK_EQ(info.variants_read, std::uint64_t{3});
+        CHECK_EQ(info.variants_written, std::uint64_t{3});
+        CHECK(info.output_written);
+        std::vector<std::string> actual_lines;
+        CHECK(read_lines(output, actual_lines));
+        CHECK(actual_lines == expected_lines);
+    }
+
+    // Preview validates the PLINK set but writes no output and reads no
+    // genotype records.
+    {
+        CountsOptions options;
+        options.use_groups = false;
+        CountsRunInfo info;
+        const auto output = temp / "plink_preview.tsv";
+        const RunResult result = pophwe::run_counts(
+            base.string() + ".bed", populations.string(), output.string(),
+            options, info);
+        CHECK(result.ok);
+        CHECK_EQ(info.groups, std::size_t{2});
+        CHECK_EQ(info.variants_read, std::uint64_t{0});
+        CHECK(!std::filesystem::exists(output));
+    }
+
+    // A sample missing from the population table must not shift the
+    // assignments of later PLINK samples.
+    {
+        const auto partial_populations = temp / "synthetic_plink_partial.pops.txt";
+        CHECK(write_file_bytes(partial_populations,
+                               "Sample\tPopulation\n"
+                               "S1\tPopA\nS3\tPopA\nS4\tPopB\nS5\tPopA\n"));
+        CountsOptions options;
+        options.use_groups = true;
+        CountsRunInfo info;
+        const auto output = temp / "plink_missing_sample.tsv";
+        const RunResult result = pophwe::run_counts(
+            base.string() + ".bed", partial_populations.string(),
+            output.string(), options, info);
+        CHECK(result.ok);
+        CHECK_EQ(info.unassigned_vcf_samples, std::size_t{1});
+        const std::vector<std::string> expected = {
+            "VariantID\tAncID_PopA\tAncID_PopB",
+            "1_100_A_G\t1/1/1\t0/0/1",
+            "rs42\t1/0/1\t1/0/0",
+            "2_300_G_A\t2/0/0\t1/0/0"};
+        std::vector<std::string> actual_lines;
+        CHECK(read_lines(output, actual_lines));
+        CHECK(actual_lines == expected);
+    }
+}
+
+void test_plink_validation(const std::filesystem::path& temp) {
+    const auto populations = temp / "plink_validation.pops.txt";
+    CHECK(write_file_bytes(populations, "Sample\tPopulation\nS1\tPopA\n"));
+    const std::string fam = "F1 S1 0 0 0 -9\n";
+    const std::string bim = "1\t.\t0\t10\tA\tG\n";
+    const std::string valid_bed = plink_bed_bytes(1, {{0}});
+
+    const auto expect_failure = [&](const std::string& name,
+                                    const std::string& fam_text,
+                                    const std::string& bim_text,
+                                    const std::string& bed_bytes,
+                                    const std::string& fragment) {
+        const auto base = temp / name;
+        CHECK(write_plink_set(base, fam_text, bim_text, bed_bytes));
+        CountsOptions options;
+        options.use_groups = true;
+        CountsRunInfo info;
+        const RunResult result = pophwe::run_counts(
+            base.string() + ".bed", populations.string(),
+            (temp / (name + ".tsv")).string(), options, info);
+        CHECK(!result.ok);
+        if (!result.ok) {
+            CHECK(result.error.find(fragment) != std::string::npos);
+        }
+    };
+
+    std::string bad_magic = valid_bed;
+    bad_magic[0] = 'X';
+    expect_failure("plink_bad_magic", fam, bim, bad_magic, "bad magic");
+
+    std::string individual_major = valid_bed;
+    individual_major[2] = static_cast<char>(0x00);
+    expect_failure("plink_individual_major", fam, bim, individual_major,
+                   "individual-major");
+
+    std::string truncated = valid_bed;
+    truncated.pop_back();
+    expect_failure("plink_truncated_bed", fam, bim, truncated, "size is");
+
+    expect_failure("plink_bad_bim", fam, "1\t.\t0\t10\tA\n", valid_bed,
+                   "PLINK .bim");
+    expect_failure("plink_bad_fam_fields", "F1 S1 0 0 0\n", bim, valid_bed,
+                   "PLINK .fam");
+    expect_failure("plink_duplicate_fam", fam + fam, bim, valid_bed,
+                   "Duplicate sample name");
+
+    // Missing sibling files are reported as errors.
+    {
+        const auto base = temp / "plink_missing";
+        CHECK(write_file_bytes(base.string() + ".fam", fam));
+        CHECK(write_file_bytes(base.string() + ".bim", bim));
+        CountsOptions options;
+        options.use_groups = true;
+        CountsRunInfo info;
+        const RunResult result = pophwe::run_counts(
+            (temp / "plink_missing.bed").string(), populations.string(),
+            (temp / "plink_missing.tsv").string(), options, info);
+        CHECK(!result.ok);
+        if (!result.ok) {
+            CHECK(result.error.find("PLINK .bed") != std::string::npos);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1205,6 +1461,9 @@ int main(int argc, char** argv) {
         test_generic_empty_population(temp.path());
         test_vcf_sample_name_validation(temp.path());
         test_record_width_exact(temp.path());
+        test_long_lines_and_buffer_boundaries(temp.path());
+        test_plink_counts(temp.path());
+        test_plink_validation(temp.path());
     } catch (const std::exception& error) {
         std::cerr << "FAIL test setup: " << error.what() << '\n';
         return 1;
