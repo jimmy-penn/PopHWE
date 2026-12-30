@@ -299,6 +299,11 @@ python PlotPopHwe.py hwe.tsv pchi_hist.png
 python PlotPopHwe.py hwe.tsv scatter.png --scatter --xvar CChi2 --yvar EChi2 --xmin -10 --xmax 500
 ```
 
+Run these commands from the repository root, where the original
+`PlotPopHwe.py` and its `modules/` package live (or make that root importable,
+for example via `PYTHONPATH`). The `cpp/` tree keeps a copy of the Python
+scripts but does not duplicate `modules/`.
+
 The first command produces a histogram (the default plot type, `PChi2` by
 default); the second produces a scatter plot. All plot options and behaviors
 remain those of `PlotPopHwe.py`: `--xvar`, `--yvar`, `--scatter`, `--gw`,
@@ -326,7 +331,9 @@ GrafAnc and generic counts paths, the no-`--use_groups` preview mode, the
 missing-sample case, the HWE paths, and the usage/runtime error exit statuses.
 It needs Python 3 for the test driver, but not for the `pophwe` binary. To
 include the plotting seam in that CTest target, configure with a Python
-interpreter that has the plotting packages installed:
+interpreter that has the plotting packages installed. The verifier looks for a
+`PlotPopHwe.py` next to a `modules/` package in `cpp/` or the repository root,
+so no copy of the modules is required under `cpp/`:
 
 ```sh
 cmake -S . -B build -DPOPHWE_PLOT_PYTHON=/path/to/plot/python

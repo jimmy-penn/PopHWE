@@ -40,6 +40,26 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def find_reference_root() -> Path:
+    """Locate the original Python scripts together with their modules package.
+
+    The cpp tree keeps copies of the scripts but intentionally no longer
+    duplicates the modules package, so run the oracle from the repository
+    root where both are present.
+    """
+    for candidate in (ROOT, ROOT.parent):
+        if (
+            (candidate / "ComputePopHWE.py").is_file()
+            and (candidate / "GetGenoCntsFromVcf.py").is_file()
+            and (candidate / "modules" / "GenotypeCounts.py").is_file()
+        ):
+            return candidate
+    return ROOT
+
+
+REFERENCE_ROOT = find_reference_root()
 HWE_HEADER = (
     "VariantID\tNaa\tNab\tNbb\tSaa\tSab\tSbb\tHetExc"
     "\tCChi2\tEChi2\tDChi2\tPChi2\tZp\tp-value"
@@ -97,7 +117,7 @@ def fail(message: str) -> None:
 def run(cmd, timeout=900):
     return subprocess.run(
         [str(part) for part in cmd],
-        cwd=ROOT,
+        cwd=REFERENCE_ROOT,
         capture_output=True,
         text=True,
         encoding="utf-8",

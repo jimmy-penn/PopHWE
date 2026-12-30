@@ -43,10 +43,12 @@ def assert_same_lines(actual: Path, expected: Path, label: str) -> None:
     raise AssertionError(f"{label}: line count {len(got)} != expected {len(want)}")
 
 
-def run(cmd: list[str], *, expect: int = 0) -> subprocess.CompletedProcess[str]:
+def run(
+    cmd: list[str], *, expect: int = 0, cwd: Path = ROOT
+) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         cmd,
-        cwd=ROOT,
+        cwd=cwd,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -59,6 +61,21 @@ def run(cmd: list[str], *, expect: int = 0) -> subprocess.CompletedProcess[str]:
             f"stdout:\n{result.stdout[-2000:]}\nstderr:\n{result.stderr[-2000:]}"
         )
     return result
+
+
+def find_plot_root() -> Path | None:
+    """Locate the retained PlotPopHwe.py together with its modules package.
+
+    The cpp tree keeps a reference copy of PlotPopHwe.py but intentionally
+    does not duplicate the Python modules package, which lives at the
+    repository root.
+    """
+    for candidate in (ROOT, ROOT.parent):
+        if (candidate / "PlotPopHwe.py").is_file() and (
+            candidate / "modules" / "HweResultFile.py"
+        ).is_file():
+            return candidate
+    return None
 
 
 def make_synthetic_inputs(directory: Path) -> tuple[Path, Path]:
@@ -306,12 +323,18 @@ def main() -> int:
             plot_python = Path(args.plot_python)
             if not plot_python.exists():
                 raise AssertionError(f"plot interpreter not found: {plot_python}")
+            plot_root = find_plot_root()
+            if plot_root is None:
+                raise AssertionError(
+                    "could not find PlotPopHwe.py next to modules/HweResultFile.py"
+                )
+            plot_script = plot_root / "PlotPopHwe.py"
             hist = tmpdir / "plot-histo.png"
             scatter = tmpdir / "plot-scatter.png"
             run(
                 [
                     str(plot_python),
-                    "PlotPopHwe.py",
+                    str(plot_script),
                     str(hwe),
                     str(hist),
                     "--xvar",
@@ -319,12 +342,13 @@ def main() -> int:
                     "--ymax",
                     "200",
                     "--chi_dist",
-                ]
+                ],
+                cwd=plot_root,
             )
             run(
                 [
                     str(plot_python),
-                    "PlotPopHwe.py",
+                    str(plot_script),
                     str(hwe),
                     str(scatter),
                     "--scatter",
@@ -340,7 +364,8 @@ def main() -> int:
                     "5",
                     "--title",
                     "C++ HWE output check",
-                ]
+                ],
+                cwd=plot_root,
             )
             for png in (hist, scatter):
                 data = png.read_bytes()
