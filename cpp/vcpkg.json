@@ -1,0 +1,8 @@
+{
+  "name": "pophwe",
+  "version-string": "0.1.0",
+  "description": "C++ genotype counts and stratified Hardy-Weinberg statistics for PopHWE",
+  "dependencies": [
+    "zlib"
+  ]
+}

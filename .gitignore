@@ -1,0 +1,34 @@
+# CMake build trees
+cpp/build/
+cpp/build-*/
+
+# Local test/verification scratch directories
+cpp/.pophwe-test/
+cpp/.pophwe-cli-tmp/
+cpp/_verify/
+
+# Compiled artifacts
+cpp/*.exe
+cpp/*.obj
+cpp/*.o
+cpp/*.a
+
+# Python bytecode
+cpp/__pycache__/
+cpp/*.pyc
+
+cpp/port_plan_assets
+cpp/data/
+cpp/tmp/
+cpp/medium_testing/
+
+cpp/plan
+
+__pycache__/
+modules/__pycache__/
+*.pyc
+
+tmp
+medium_testing/baseline
+medium_testing/output
+
