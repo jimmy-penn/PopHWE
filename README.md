@@ -5,11 +5,14 @@ Developer: [Yumi (Jimmy) Jin, PhD](mailto:yumijin@hotmail.com).
 
 ### Required libraries and files
 
-PopHWE is currently implemented in python. The source code and required files can be downloaded using the following command:
+PopHWE was originally implemented in Python. The source code and required files can be downloaded using the following command:
 
 ``` sh
 $ git clone https://github.com/jimmy-penn/pophwe.git
 ```
+
+PopHWE was implemented in C++20 on 12/30/2026 using DeepSeek, see [pophwe documentation](https://github.com/jimmy-penn/PopHWE/blob/main/cpp/README.md).
+
 
 ### Running medium tests
 

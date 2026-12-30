@@ -1,6 +1,6 @@
 # PopHWE Software Documentation
 
-PopHWE performs HWE tests for genotype datasets in the presence of population structure. It is currently implemented in Python. The test dataset is partitioned into relatively homogeneous ancestry groups. PopHWE uses the method described in [Jin and Bao (2026)](https://langtaosha.org.cn/lts/en/preprint/view/366) to calculate a chi-square value χ<sub>p</sub><sup>2</sup>, which can be used to compute the p-value under the null hypothesis that every ancestry group is in HWE. It also calculates other chi-square values, χ<sub>c</sub><sup>2</sup>, χ<sub>e</sub><sup>2</sup>, and χ<sub>d</sub><sup>2</sup>, as described in the manuscript.
+PopHWE performs HWE tests for genotype datasets in the presence of population structure. It is implemented in both Python and C++. This is the documentation of the Python implementation. For C++ implementation see [pophwe documentation](https://github.com/jimmy-penn/PopHWE/blob/main/cpp/README.md). Given a dataset partitioned into relatively homogeneous ancestry groups by GrafAnc or other tools, PopHWE uses the method described in [Jin and Bao (2026)](https://langtaosha.org.cn/lts/en/preprint/view/366) to calculate a chi-square value χ<sub>p</sub><sup>2</sup>, which can be used to compute the p-value under the null hypothesis that every ancestry group is in HWE. It also calculates other chi-square values, χ<sub>c</sub><sup>2</sup>, χ<sub>e</sub><sup>2</sup>, and χ<sub>d</sub><sup>2</sup>, as described in the manuscript.
 
 ### Input files
 
