@@ -51,6 +51,40 @@ struct HweValues {
 
 [[nodiscard]] double normal_two_sided_p(double z) noexcept;
 
+// Standard-normal quantile (inverse CDF) for p in (0, 1).
+[[nodiscard]] double normal_quantile(double p) noexcept;
+
+// Two-sided exact HWE test conditional on the observed allele counts
+// (Wigginton et al. 2005 recurrence; matches PLINK's exact test).
+[[nodiscard]] double exact_hwe_pvalue(std::uint64_t aa, std::uint64_t ab,
+                                      std::uint64_t bb);
+
+// Exact HWE p-value converted to a signed z value.  Heterozygote excess
+// (observed ab > HWE expectation) is negative, matching the paper's
+// Stouffer meta-analysis sign convention.
+[[nodiscard]] double hwe_exact_signed_z(std::uint64_t aa, std::uint64_t ab,
+                                        std::uint64_t bb);
+
+struct ExactHweResult {
+    double p_value{1.0};
+    double z{};
+};
+
+// Computes the exact two-sided p-value and its signed z value together.
+[[nodiscard]] ExactHweResult exact_hwe_test(std::uint64_t aa, std::uint64_t ab,
+                                            std::uint64_t bb);
+
+// Stouffer weighted combination: sum(z_i * sqrt(N_i)) / sqrt(sum(N_i)).
+class StoufferAccumulator {
+public:
+    void add(double z, std::uint64_t n) noexcept;
+    [[nodiscard]] double finish() const noexcept;
+
+private:
+    double weighted_sum_{};
+    double total_n_{};
+};
+
 class HweAccumulator {
 public:
     void add(const GenotypeCounts& group) noexcept;

@@ -1,6 +1,6 @@
 # PopHWE C++ (`pophwe`)
 
-`pophwe` is a C++20 implementation of the two data-processing stages of the
+`pophwe` is a C++20 implementation of the data-processing stages of the
 PopHWE4AI pipeline:
 
 1. `pophwe counts` reads genotypes from a gzip-compressed VCF or a PLINK 1
@@ -8,6 +8,8 @@ PopHWE4AI pipeline:
    counts AA/AB/BB genotypes per group.
 2. `pophwe hwe` reads those counts and writes the stratified HWE statistics
    table.
+3. `pophwe meta` runs the exact HWE test in each stratum and combines the
+   signed stratum z-values with Stouffer's method.
 
 The C++ path ends at the 14-column HWE TSV. Plotting deliberately remains in
 Python, using the existing `PlotPopHwe.py`, which accepts the C++-written HWE
@@ -21,7 +23,7 @@ TSV unchanged. There is **no C++ plotting command**.
 | Pooled and stratified HWE statistics | C++ `pophwe hwe` (this build) | 14-column HWE TSV |
 | Plotting | Python `PlotPopHwe.py` (retained, unchanged) | PNG figures |
 | Ancestry inference | GrafAnc, outside this repository | Sample-group table |
-| Exact HWE and Stouffer meta-analysis | Not provided in v1 | Not part of the C++ CLI |
+| Exact HWE and Stouffer meta-analysis | C++ `pophwe meta` (this build) | Meta-analysis TSV, optional per-stratum exact p/z TSV |
 
 Python is **not** required to build or run the `pophwe` binary. Python *is*
 still required for the plotting stage, with the environment already used by
@@ -86,7 +88,8 @@ binary and the headers.
 ```text
 pophwe counts <vcf.gz|genotype.bed> <sample_population> <output.tsv> [options]
 pophwe hwe <counts.tsv> <output.tsv> [options]
-pophwe help [counts|hwe]
+pophwe meta <counts.tsv> <output.tsv> [options]
+pophwe help [counts|hwe|meta]
 pophwe --help
 pophwe --version
 ```
@@ -94,6 +97,7 @@ pophwe --version
 `pophwe --version` prints `pophwe 0.1.0`. `pophwe --help`,
 `pophwe help counts`, and `pophwe counts --help` describe the same commands and
 options; `pophwe hwe --help` does the same for `hwe`.
+`pophwe meta --help` does the same for `meta`.
 
 ### `pophwe counts`
 
@@ -135,6 +139,44 @@ pophwe hwe <counts.tsv> <output.tsv> [--min_pop_size N] [--min_MAF F]
 The command reports the input file, the number of ancestry groups, rows read,
 rows written, and ends with
 `Saved total <rows_written> lines to output file <output.tsv>`.
+
+### `pophwe meta`
+
+```text
+pophwe meta <counts.tsv> <output.tsv> [--min_pop_size N] [--min_MAF F] \
+    [--strata_out FILE]
+```
+
+This is the paper's exact-HWE + Stouffer comparator. In each ancestry group,
+it runs the two-sided exact HWE test conditional on the observed allele counts
+(the Wigginton/Cutler/Abecasis recurrence used by PLINK). The exact p-value is
+converted to a z-value and given a negative sign when the group has
+heterozygote excess (observed heterozygotes above the HWE expectation). The
+stratum z-values are combined with Stouffer's method:
+
+```text
+Zm = sum_i(z_i * sqrt(N_i)) / sqrt(sum_i(N_i))
+```
+
+`Zm2` is `Zm^2`, and `p-value` is the two-sided standard-normal tail for `Zm`.
+The main output has columns:
+
+```text
+VariantID	Naa	Nab	Nbb	HetExc	Zm	Zm2	p-value
+```
+
+Rows are filtered with the same pooled `--min_pop_size` and `--min_MAF` rules
+as `pophwe hwe`. Strata with zero genotype counts are ignored. With
+`--strata_out FILE`, a long table is also written with one row per non-empty
+variant/stratum:
+
+```text
+VariantID	Group	Naa	Nab	Nbb	ExactP	Z
+```
+
+`Group` is copied from the corresponding counts header cell. Exact p-values
+are written in scientific notation with six decimals and Z with six decimals.
+The 14-column `pophwe hwe` output remains unchanged.
 
 ### Argument conventions and exit status
 
@@ -403,9 +445,10 @@ See `VERIFICATION.md` for the exact invocation and coverage.
 
 - **No plotting command.** `pophwe` has no `plot` subcommand; plotting is the
   Python `PlotPopHwe.py` stage and requires its Python environment.
-- **No exact-HWE or meta-analysis in v1.** The CLI implements the working
-  chi-square/score HWE path only. There is no exact-HWE test and no Stouffer
-  meta-analysis command; `pophwe meta` does not exist.
+- **Exact HWE and Stouffer meta-analysis use the paper's comparator definition.**
+  `pophwe meta` reports the exact-test/Stouffer result only; it does not change
+  the default 14-column output of `pophwe hwe`. Its small-sample calibration
+  caveats are those described in the paper.
 - **Legacy 602 grouping quirk retained.** In the admixture split, `602` is in
   the special-ID set but the original code never selects a raw score for it
   (its branch tests `603` twice). With splitting enabled it therefore receives

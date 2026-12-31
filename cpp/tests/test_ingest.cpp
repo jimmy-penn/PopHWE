@@ -1440,7 +1440,7 @@ void test_plink_validation(const std::filesystem::path& temp) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const auto marker = find_repo_file("PopHWE4AI_Cpp_Port_Plan.md", argc, argv);
+    const auto marker = find_repo_file("CMakeLists.txt", argc, argv);
     if (marker.empty()) {
         std::cerr << "cannot locate the repository root; run this test from the "
                      "repository root\n";

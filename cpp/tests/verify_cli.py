@@ -342,6 +342,44 @@ def main() -> int:
             "hwe / MAF 0.05 filter",
         )
 
+        # Exact HWE per stratum and Stouffer meta-analysis.
+        meta_counts = tmpdir / "meta-counts.tsv"
+        meta_counts.write_text(
+            "VariantID\tAncID_G1\tAncID_G2\n"
+            "row1\t393/952/1159\t10/20/10\n"
+            "row2\t3/4/3\t4/3/3\n",
+            encoding="utf-8",
+        )
+        meta_out = tmpdir / "meta.tsv"
+        meta_strata = tmpdir / "meta-strata.tsv"
+        run(
+            [
+                str(pophwe),
+                "meta",
+                str(meta_counts),
+                str(meta_out),
+                "--strata_out",
+                str(meta_strata),
+            ]
+        )
+        expected_meta = [
+            "VariantID\tNaa\tNab\tNbb\tHetExc\tZm\tZm2\tp-value",
+            "row1\t403\t972\t1169\tFalse\t7.9446\t63.1160\t1.95e-15",
+            "row2\t7\t7\t6\tFalse\t1.2296\t1.5118\t2.19e-01",
+        ]
+        if read_lines(meta_out) != expected_meta:
+            raise AssertionError(f"meta output mismatch:\n{read_lines(meta_out)}")
+        expected_strata = [
+            "VariantID\tGroup\tNaa\tNab\tNbb\tExactP\tZ",
+            "row1\tAncID_G1\t393\t952\t1159\t1.168167e-15\t8.007760",
+            "row1\tAncID_G2\t10\t20\t10\t1.000000e+00\t0.000000",
+            "row2\tAncID_G1\t3\t4\t3\t5.635324e-01\t0.577603",
+            "row2\tAncID_G2\t4\t3\t3\t2.455347e-01\t1.161264",
+        ]
+        if read_lines(meta_strata) != expected_strata:
+            raise AssertionError(f"meta strata output mismatch:\n{read_lines(meta_strata)}")
+        print("ok  exact HWE and Stouffer meta-analysis")
+
         # Usage errors and runtime errors must have distinct non-zero statuses.
         result = run([str(pophwe), "hwe", "--not-a-real-option"], expect=2)
         if "ERROR:" not in result.stderr:

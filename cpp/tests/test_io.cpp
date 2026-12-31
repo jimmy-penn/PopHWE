@@ -378,6 +378,55 @@ void test_small_hwe_run_and_filters() {
     }
 }
 
+void test_small_meta_run() {
+    TempDir temp;
+    const auto input = temp.path() / "meta_counts.tsv";
+    const auto output = temp.path() / "meta.tsv";
+    const auto strata = temp.path() / "meta_strata.tsv";
+
+    write_text_file(input,
+                    "VariantID\tAncID_G1\tAncID_G2\n"
+                    "row1\t393/952/1159\t10/20/10\n"
+                    "row2\t3/4/3\t4/3/3\n"
+                    "row3\t10/20/10\t0/0/0\n"
+                    "too_small\t2/3/4\t0/0/0\n"
+                    "low_maf\t99/2/0\t99/1/0\n");
+
+    pophwe::HweOptions options;  // defaults: min_pop_size 10, min_MAF 0.01
+    pophwe::HweRunInfo info;
+    const pophwe::RunResult result = pophwe::run_meta(
+        input.string(), output.string(), options, strata.string(), info);
+    CHECK(result.ok);
+    if (!result.ok) {
+        std::cerr << "  run_meta error: " << result.error << '\n';
+        return;
+    }
+    CHECK_EQ(info.groups, std::uint64_t{2});
+    CHECK_EQ(info.rows_read, std::uint64_t{5});
+    CHECK_EQ(info.rows_written, std::uint64_t{3});
+
+    const auto lines = read_lines(output);
+    CHECK_EQ(lines.size(), std::size_t{4});
+    if (lines.size() == 4) {
+        CHECK_EQ(lines[0], std::string("VariantID\tNaa\tNab\tNbb\tHetExc\tZm\tZm2\tp-value"));
+        CHECK_EQ(lines[1], std::string("row1\t403\t972\t1169\tFalse\t7.9446\t63.1160\t1.95e-15"));
+        CHECK_EQ(lines[2], std::string("row2\t7\t7\t6\tFalse\t1.2296\t1.5118\t2.19e-01"));
+        CHECK_EQ(lines[3], std::string("row3\t10\t20\t10\tTrue\t0.0000\t0.0000\t1.00e+00"));
+    }
+
+    const auto strata_lines = read_lines(strata);
+    CHECK_EQ(strata_lines.size(), std::size_t{6});
+    if (strata_lines.size() == 6) {
+        CHECK_EQ(strata_lines[0], std::string("VariantID\tGroup\tNaa\tNab\tNbb\tExactP\tZ"));
+        CHECK_EQ(strata_lines[1],
+                 std::string("row1\tAncID_G1\t393\t952\t1159\t1.168167e-15\t8.007760"));
+        CHECK_EQ(strata_lines[2],
+                 std::string("row1\tAncID_G2\t10\t20\t10\t1.000000e+00\t0.000000"));
+        CHECK_EQ(strata_lines[5],
+                 std::string("row3\tAncID_G1\t10\t20\t10\t1.000000e+00\t0.000000"));
+    }
+}
+
 void test_invalid_group_cells_contribute_zero() {
     TempDir temp;
     const auto input = temp.path() / "invalid_cells.tsv";
@@ -683,6 +732,7 @@ int main(int argc, char** argv) {
     try {
         test_formatting_and_writers();
         test_small_hwe_run_and_filters();
+        test_small_meta_run();
         test_invalid_group_cells_contribute_zero();
         test_error_handling();
         test_baseline_22_groups(argc, argv);

@@ -52,6 +52,12 @@ struct HweCommand {
     std::vector<std::string> positional;
 };
 
+struct MetaCommand {
+    pophwe::HweOptions options;
+    std::string strata_out;
+    std::vector<std::string> positional;
+};
+
 void print_top_help(std::ostream& out) {
     out << "pophwe " << kVersion
         << " - genotype counts and stratified HWE statistics from VCF or PLINK data\n"
@@ -59,13 +65,15 @@ void print_top_help(std::ostream& out) {
         << "Usage:\n"
         << "  pophwe counts <vcf.gz|genotype.bed> <sample_population> <output.tsv> [options]\n"
         << "  pophwe hwe <counts.tsv> <output.tsv> [options]\n"
-        << "  pophwe help [counts|hwe]\n"
+        << "  pophwe meta <counts.tsv> <output.tsv> [options]\n"
+        << "  pophwe help [counts|hwe|meta]\n"
         << "  pophwe --help\n"
         << "  pophwe --version\n"
         << "\n"
         << "Commands:\n"
         << "  counts   Assign VCF/PLINK samples to ancestry groups and count genotypes per group.\n"
         << "  hwe      Compute pooled and stratified HWE statistics from a counts TSV.\n"
+        << "  meta     Exact HWE per stratum with Stouffer meta-analysis.\n"
         << "  help     Show this help, or help for one of the commands above.\n"
         << "\n"
         << "Options for counts:\n"
@@ -79,6 +87,12 @@ void print_top_help(std::ostream& out) {
         << "  --min_pop_size N     Minimum pooled genotype count for a row (default: 10).\n"
         << "  --min_MAF F          Minimum minor allele frequency for a row (default: 0.01).\n"
         << "  -h, --help           Show help for the hwe command.\n"
+        << "\n"
+        << "Options for meta:\n"
+        << "  --min_pop_size N     Minimum pooled genotype count for a row (default: 10).\n"
+        << "  --min_MAF F          Minimum minor allele frequency for a row (default: 0.01).\n"
+        << "  --strata_out FILE    Optional per-stratum exact p-value/z table.\n"
+        << "  -h, --help           Show help for the meta command.\n"
         << "\n"
         << "Value options accept both '--option value' and '--option=value'. Options may\n"
         << "appear anywhere after the command name. '--' ends option parsing.\n"
@@ -142,6 +156,31 @@ void print_hwe_help(std::ostream& out) {
         << "\n"
         << "There is no plotting command in the C++ program. PlotPopHwe.py remains the\n"
         << "plotting stage and accepts this HWE TSV unchanged.\n";
+}
+
+void print_meta_help(std::ostream& out) {
+    out << "Usage:\n"
+        << "  pophwe meta <counts.tsv> <output.tsv> [options]\n"
+        << "\n"
+        << "Run the exact two-sided HWE test in each ancestry stratum and combine\n"
+        << "the signed stratum z-values with Stouffer's method:\n"
+        << "  Zm = sum(z_i * sqrt(N_i)) / sqrt(sum(N_i)).\n"
+        << "Heterozygote excess (observed heterozygotes above the HWE expectation)\n"
+        << "is assigned a negative z sign.\n"
+        << "\n"
+        << "Positional arguments:\n"
+        << "  <counts.tsv>         Counts TSV with a 'VariantID' column and 'aa/ab/bb' cells.\n"
+        << "  <output.tsv>         Destination meta-analysis TSV.\n"
+        << "\n"
+        << "Options:\n"
+        << "  --min_pop_size N     Minimum pooled genotype count for a row (default: 10).\n"
+        << "  --min_MAF F          Minimum minor allele frequency for a row (default: 0.01).\n"
+        << "  --strata_out FILE    Also write per-stratum exact p-values and z-values.\n"
+        << "  -h, --help           Show this help.\n"
+        << "\n"
+        << "The main output columns are VariantID, Naa, Nab, Nbb, HetExc, Zm, Zm2,\n"
+        << "and p-value. With --strata_out, each variant/group row has VariantID,\n"
+        << "Group, Naa, Nab, Nbb, ExactP, and Z.\n";
 }
 
 int print_usage_error(std::string_view hint_command, const std::string& message) {
@@ -400,6 +439,113 @@ ParseOutcome parse_hwe_args(const std::vector<std::string_view>& args, HweComman
     return ParseOutcome::ok;
 }
 
+ParseOutcome parse_meta_args(const std::vector<std::string_view>& args, MetaCommand& command,
+                             std::string& error) {
+    bool positional_only = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view token = args[i];
+        if (!positional_only && token == "--") {
+            positional_only = true;
+            continue;
+        }
+        if (positional_only || token.empty() || token.front() != '-' || token == "-") {
+            command.positional.emplace_back(token);
+            continue;
+        }
+        if (token == "--help" || token == "-h") {
+            return ParseOutcome::help;
+        }
+        if (token.substr(0, 2) != "--") {
+            error = "unknown option '" + std::string(token) + "'";
+            return ParseOutcome::error;
+        }
+
+        std::string_view name = token;
+        std::string_view inline_value;
+        bool has_inline_value = false;
+        const auto equals = token.find('=');
+        if (equals != std::string_view::npos) {
+            name = token.substr(0, equals);
+            inline_value = token.substr(equals + 1);
+            has_inline_value = true;
+        }
+
+        if (name == "--min_pop_size") {
+            std::string_view value;
+            if (has_inline_value) {
+                value = inline_value;
+            } else {
+                if (i + 1 >= args.size()) {
+                    error = "option '--min_pop_size' requires a value";
+                    return ParseOutcome::error;
+                }
+                value = args[++i];
+            }
+            std::size_t parsed{};
+            if (!parse_integer(value, parsed)) {
+                error = "invalid non-negative integer '" + std::string(value) +
+                        "' for '--min_pop_size'";
+                return ParseOutcome::error;
+            }
+            command.options.min_pop_size = parsed;
+            continue;
+        }
+
+        if (name == "--min_MAF") {
+            std::string_view value;
+            if (has_inline_value) {
+                value = inline_value;
+            } else {
+                if (i + 1 >= args.size()) {
+                    error = "option '--min_MAF' requires a value";
+                    return ParseOutcome::error;
+                }
+                value = args[++i];
+            }
+            double parsed{};
+            if (!parse_double(value, parsed)) {
+                error = "invalid number '" + std::string(value) + "' for '--min_MAF'";
+                return ParseOutcome::error;
+            }
+            command.options.min_maf = parsed;
+            continue;
+        }
+
+        if (name == "--strata_out") {
+            std::string_view value;
+            if (has_inline_value) {
+                value = inline_value;
+            } else {
+                if (i + 1 >= args.size()) {
+                    error = "option '--strata_out' requires a value";
+                    return ParseOutcome::error;
+                }
+                value = args[++i];
+                if (value.substr(0, 2) == "--") {
+                    error = "option '--strata_out' requires a value";
+                    return ParseOutcome::error;
+                }
+            }
+            if (value.empty()) {
+                error = "option '--strata_out' requires a non-empty value";
+                return ParseOutcome::error;
+            }
+            command.strata_out = std::string(value);
+            continue;
+        }
+
+        error = "unknown option '" + std::string(name) + "'";
+        return ParseOutcome::error;
+    }
+
+    if (command.positional.size() != 2) {
+        error = "'meta' expects 2 positional arguments (<counts.tsv> <output.tsv>), got " +
+                std::to_string(command.positional.size());
+        return ParseOutcome::error;
+    }
+    return ParseOutcome::ok;
+}
+
 int run_counts_command(const std::vector<std::string_view>& args) {
     CountsCommand command;
     std::string error;
@@ -519,6 +665,51 @@ int run_hwe_command(const std::vector<std::string_view>& args) {
     return 0;
 }
 
+int run_meta_command(const std::vector<std::string_view>& args) {
+    MetaCommand command;
+    std::string error;
+    switch (parse_meta_args(args, command, error)) {
+        case ParseOutcome::help:
+            print_meta_help(std::cout);
+            return 0;
+        case ParseOutcome::error:
+            return print_usage_error("meta", error);
+        case ParseOutcome::ok:
+            break;
+    }
+
+    const std::string& counts_file = command.positional[0];
+    const std::string& output_file = command.positional[1];
+    std::cout << "Input counts file: " << counts_file << '\n';
+
+    pophwe::HweRunInfo info;
+    pophwe::RunResult result;
+    try {
+        result = pophwe::run_meta(counts_file, output_file, command.options,
+                                  command.strata_out, info);
+    } catch (const std::exception& ex) {
+        print_runtime_error("meta", ex.what());
+        return 1;
+    } catch (...) {
+        print_runtime_error("meta", {});
+        return 1;
+    }
+    if (!result.ok) {
+        print_runtime_error("meta", result.error);
+        return 1;
+    }
+
+    std::cout << "Number of ancestry groups: " << info.groups << '\n';
+    std::cout << "Rows read: " << info.rows_read << '\n';
+    std::cout << "Rows written: " << info.rows_written << '\n';
+    std::cout << "Saved total " << info.rows_written << " lines to output file "
+              << output_file << '\n';
+    if (!command.strata_out.empty()) {
+        std::cout << "Saved per-stratum exact results to " << command.strata_out << '\n';
+    }
+    return 0;
+}
+
 int run(const std::vector<std::string_view>& args) {
     if (args.empty()) {
         return print_usage_error("", "missing command");
@@ -558,6 +749,10 @@ int run(const std::vector<std::string_view>& args) {
             print_hwe_help(std::cout);
             return 0;
         }
+        if (topic == "meta") {
+            print_meta_help(std::cout);
+            return 0;
+        }
         if (topic == "help" || topic == "--help" || topic == "-h") {
             print_top_help(std::cout);
             return 0;
@@ -571,6 +766,10 @@ int run(const std::vector<std::string_view>& args) {
     if (command == "hwe") {
         const std::vector<std::string_view> rest(args.begin() + 1, args.end());
         return run_hwe_command(rest);
+    }
+    if (command == "meta") {
+        const std::vector<std::string_view> rest(args.begin() + 1, args.end());
+        return run_meta_command(rest);
     }
     if (!command.empty() && command.front() == '-') {
         return print_usage_error("", "unknown option '" + std::string(command) + "'");

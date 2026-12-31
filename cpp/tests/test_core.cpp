@@ -4,6 +4,7 @@
 
 #include "pophwe/core.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -310,6 +311,62 @@ void test_normal_two_sided_p() {
     CHECK(pophwe::normal_two_sided_p(2.0) < pophwe::normal_two_sided_p(1.0));
 }
 
+void test_normal_quantile() {
+    CHECK_NEAR(pophwe::normal_quantile(0.5), 0.0, 1e-15);
+    CHECK_NEAR(pophwe::normal_quantile(0.975), 1.959963984540054, 1e-9);
+    CHECK_NEAR(pophwe::normal_quantile(0.025), -1.959963984540054, 1e-9);
+    const double z = pophwe::normal_quantile(1e-16);
+    CHECK_NEAR(z, -8.222082216130435, 1e-7);
+    // Round-trip through the normal two-sided tail.
+    for (const double p : {0.5, 0.05, 0.001, 1e-12}) {
+        const double quantile = -pophwe::normal_quantile(p * 0.5);
+        CHECK_NEAR(pophwe::normal_two_sided_p(quantile), p,
+                   std::max(1e-15, p * 1e-7));
+    }
+}
+
+void test_exact_hwe() {
+    // Values from the shipped PLINK .hwe file (same exact-test definition).
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(393, 952, 1159), 1.168167e-15, 1e-20);
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(16, 145, 2336), 2.93678e-8, 1e-12);
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(158, 646, 1693), 1.54798e-15, 1e-20);
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(0, 3, 2501), 1.0, 0.0);
+
+    // Symmetry and degenerate/monomorphic cases.
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(100, 50, 80),
+               pophwe::exact_hwe_pvalue(80, 50, 100), 1e-15);
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(0, 0, 100), 1.0, 0.0);
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(100, 0, 0), 1.0, 0.0);
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(0, 0, 0), 1.0, 0.0);
+    CHECK_NEAR(pophwe::exact_hwe_pvalue(10, 20, 10), 1.0, 1e-12);
+
+    // Sign convention: HetDef is positive, HetExc is negative.
+    const pophwe::ExactHweResult deficit = pophwe::exact_hwe_test(393, 952, 1159);
+    CHECK_NEAR(deficit.p_value, 1.168167e-15, 1e-20);
+    CHECK(deficit.z > 0.0);
+    CHECK_NEAR(deficit.z, 8.00776, 1e-4);
+    const pophwe::ExactHweResult excess = pophwe::exact_hwe_test(10, 30, 10);
+    CHECK(excess.z < 0.0);
+    const pophwe::ExactHweResult balanced = pophwe::exact_hwe_test(10, 20, 10);
+    CHECK_NEAR(balanced.z, 0.0, 0.0);
+}
+
+void test_stouffer() {
+    pophwe::StoufferAccumulator acc;
+    acc.add(1.0, 100);
+    acc.add(-1.0, 100);
+    CHECK_NEAR(acc.finish(), 0.0, 1e-15);
+
+    pophwe::StoufferAccumulator combined;
+    combined.add(1.0, 100);
+    combined.add(2.0, 100);
+    CHECK_NEAR(combined.finish(), 3.0 / std::sqrt(2.0), 1e-12);
+
+    pophwe::StoufferAccumulator zero_weight;
+    zero_weight.add(5.0, 0);
+    CHECK_NEAR(zero_weight.finish(), 0.0, 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -318,6 +375,9 @@ int main() {
     test_one_group_invariants();
     test_degenerate_and_het_excess_equality();
     test_normal_two_sided_p();
+    test_normal_quantile();
+    test_exact_hwe();
+    test_stouffer();
 
     std::printf("core tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
